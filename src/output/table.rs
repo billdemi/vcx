@@ -5,22 +5,30 @@ use crate::core::diagnostic::*;
 use crate::core::rule::ContextFile;
 use crate::detect::scanner;
 
+fn normalize_display_path(path: &str) -> String {
+    path.replace('\\', "/")
+}
+
+fn relative_display_path(path: &std::path::Path, project_dir: &std::path::Path) -> String {
+    let canonical_dir = std::fs::canonicalize(project_dir).unwrap_or(project_dir.to_path_buf());
+    let canonical_file = std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+
+    let rel_path = canonical_file
+        .strip_prefix(&canonical_dir)
+        .unwrap_or(path)
+        .to_string_lossy();
+
+    normalize_display_path(&rel_path)
+}
+
 /// Format scan results as a table
 pub fn format_scan(files: &[ContextFile], project_dir: &std::path::Path) -> String {
     let mut table = Table::new();
     table.set_content_arrangement(ContentArrangement::Dynamic);
     table.set_header(vec!["Tool", "File", "Size", "Modified", "Status"]);
 
-    // Try to get canonical project dir for prefix stripping
-    let canonical_dir = std::fs::canonicalize(project_dir).unwrap_or(project_dir.to_path_buf());
-
     for file in files {
-        let canonical_file = std::fs::canonicalize(&file.path).unwrap_or(file.path.clone());
-        let rel_path = canonical_file
-            .strip_prefix(&canonical_dir)
-            .unwrap_or(&file.path)
-            .to_string_lossy()
-            .to_string();
+        let rel_path = relative_display_path(&file.path, project_dir);
 
         let size = scanner::format_size(file.size_bytes);
         let modified = file
@@ -29,11 +37,7 @@ pub fn format_scan(files: &[ContextFile], project_dir: &std::path::Path) -> Stri
             .map(|m| scanner::format_relative_time(m))
             .unwrap_or_else(|| "unknown".to_string());
 
-        let status = if file.deprecated {
-            "deprecated"
-        } else {
-            "ok"
-        };
+        let status = if file.deprecated { "deprecated" } else { "ok" };
 
         table.add_row(vec![
             Cell::new(file.tool.display_name()),
@@ -75,14 +79,9 @@ pub fn format_lint(diagnostics: &[Diagnostic], project_dir: &std::path::Path) ->
     }
 
     let mut output = String::new();
-    let canonical_dir = std::fs::canonicalize(project_dir).unwrap_or(project_dir.to_path_buf());
 
     for d in diagnostics {
-        let canonical_file = std::fs::canonicalize(&d.file).unwrap_or(d.file.clone());
-        let rel_path = canonical_file
-            .strip_prefix(&canonical_dir)
-            .unwrap_or(&d.file)
-            .to_string_lossy();
+        let rel_path = relative_display_path(&d.file, project_dir);
 
         let severity_str = match d.severity {
             Severity::Error => "error".red().bold().to_string(),
@@ -96,11 +95,7 @@ pub fn format_lint(diagnostics: &[Diagnostic], project_dir: &std::path::Path) ->
         ));
 
         if let Some(ref related) = d.related {
-            let canonical_related = std::fs::canonicalize(&related.file).unwrap_or(related.file.clone());
-            let rel_related = canonical_related
-                .strip_prefix(&canonical_dir)
-                .unwrap_or(&related.file)
-                .to_string_lossy();
+            let rel_related = relative_display_path(&related.file, project_dir);
             output.push_str(&format!(
                 "  {}:{}  {}\n",
                 rel_related, related.line, related.message,
@@ -153,11 +148,7 @@ pub fn format_status(
 
     let bar_filled = score / 10;
     let bar_empty = 10 - bar_filled;
-    let bar = format!(
-        "{}{}",
-        "█".repeat(bar_filled),
-        "░".repeat(bar_empty),
-    );
+    let bar = format!("{}{}", "█".repeat(bar_filled), "░".repeat(bar_empty));
 
     let tools_str = detected
         .iter()
@@ -202,4 +193,53 @@ Run `vcx lint` for details."#,
         score,
         bar,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn normalizes_windows_separators_for_display() {
+        assert_eq!(
+            normalize_display_path(r".cursor\rules\typescript.mdc"),
+            ".cursor/rules/typescript.mdc",
+        );
+    }
+
+    #[test]
+    fn formats_relative_paths_with_forward_slashes() {
+        let project_dir = PathBuf::from("project");
+        let file_path = project_dir
+            .join(".cursor")
+            .join("rules")
+            .join("typescript.mdc");
+
+        assert_eq!(
+            relative_display_path(&file_path, &project_dir),
+            ".cursor/rules/typescript.mdc",
+        );
+    }
+
+    #[test]
+    fn lint_output_normalizes_windows_style_paths() {
+        let diagnostics = vec![Diagnostic {
+            rule_id: "vcx/test".to_string(),
+            severity: Severity::Warning,
+            message: "mixed separators".to_string(),
+            file: PathBuf::from(r".cursor\rules\typescript.mdc"),
+            line: 10,
+            related: Some(RelatedLocation {
+                file: PathBuf::from(r".claude\settings.md"),
+                line: 3,
+                message: "related file".to_string(),
+            }),
+        }];
+
+        let output = format_lint(&diagnostics, std::path::Path::new("."));
+
+        assert!(output.contains(".cursor/rules/typescript.mdc:10"));
+        assert!(output.contains(".claude/settings.md:3"));
+    }
 }
